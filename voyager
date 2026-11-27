@@ -7,35 +7,78 @@ EPHEM_CACHE="$CACHE_DIR/voyager_ephem_cache"
 LAST_RUN_CACHE="$CACHE_DIR/voyager_last_run"
 
 FORCE_REFRESH=false
+LIVE_MODE=false
+PLAIN_MODE=false
+SCALE_MODE="linear"
+USE_COLOR="auto"
 
 usage() {
   cat <<'EOF'
 Usage: voyager [OPTIONS]
 
-Display live Earth distance, velocity, and one-way light time for
-NASA's Voyager 1 and Voyager 2 spacecraft using the JPL Horizons API.
+Live terminal telemetry & ASCII visualization for NASA's Voyager 1 & 2
+spacecraft using the NASA/JPL Horizons API.
 
 Options:
-  -r, --refresh   Force refresh of cached ephemeris data from JPL Horizons
-  -h, --help      Show this help message and exit
+  -l, --live            Launch interactive animated live TUI (10 FPS)
+  -s, --scale MODE      Distance map scale: 'linear' (default) or 'log'
+  -r, --refresh         Force refresh of cached ephemeris from JPL Horizons
+      --plain           Simple text-only output (no TUI boxes or colors)
+      --no-color        Disable ANSI colors
+      --color           Force ANSI colors even when piped
+  -h, --help            Show this help message and exit
+
+Live mode keys:
+  q / Esc               Quit
+  s                     Toggle linear / log distance scale
+  r                     Refresh ephemeris from NASA JPL Horizons
+  p / Space             Pause / resume animation
 EOF
 }
 
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -l|--live)
+      LIVE_MODE=true
+      ;;
+    -s|--scale)
+      if [ $# -lt 2 ]; then
+        echo "Error: --scale requires 'linear' or 'log'." >&2
+        exit 1
+      fi
+      shift
+      case "$1" in
+        linear|log) SCALE_MODE="$1" ;;
+        *)
+          echo "Error: invalid scale '$1' (expected 'linear' or 'log')." >&2
+          exit 1
+          ;;
+      esac
+      ;;
     -r|--refresh)
       FORCE_REFRESH=true
+      ;;
+    --plain)
+      PLAIN_MODE=true
+      USE_COLOR="never"
+      ;;
+    --no-color)
+      USE_COLOR="never"
+      ;;
+    --color)
+      USE_COLOR="always"
       ;;
     -h|--help)
       usage
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       usage >&2
       exit 1
       ;;
   esac
+  shift
 done
 
 for cmd in curl awk date; do
@@ -45,7 +88,25 @@ for cmd in curl awk date; do
   fi
 done
 
+if [ "$USE_COLOR" = "auto" ]; then
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    USE_COLOR="always"
+  else
+    USE_COLOR="never"
+  fi
+fi
+
 mkdir -p "$CACHE_DIR"
+
+get_now_float() {
+  local ns
+  ns=$(date +%s.%N 2>/dev/null || true)
+  if [[ "$ns" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    printf '%s\n' "$ns"
+  else
+    date +%s
+  fi
+}
 
 format_utc_for_horizons() {
   local ts="$1"
@@ -54,12 +115,26 @@ format_utc_for_horizons() {
 
 format_local_time() {
   local ts="$1"
-  date -d "@$ts" 2>/dev/null || date -r "$ts"
+  date -d "@$ts" "+%Y-%m-%d %H:%M:%S %Z" 2>/dev/null || date -r "$ts" "+%Y-%m-%d %H:%M:%S %Z"
 }
 
 format_utc_time() {
   local ts="$1"
   date -u -d "@$ts" "+%Y-%m-%d %H:%M:%S UTC" 2>/dev/null || date -u -r "$ts" "+%Y-%m-%d %H:%M:%S UTC"
+}
+
+get_term_cols() {
+  local cols=""
+  if [ -t 1 ] && command -v stty >/dev/null 2>&1; then
+    cols=$(stty size 2>/dev/null | awk '{print $2}' || true)
+  fi
+  if [ -z "$cols" ] && command -v tput >/dev/null 2>&1; then
+    cols=$(tput cols 2>/dev/null || true)
+  fi
+  if ! [[ "$cols" =~ ^[0-9]+$ ]] || [ "$cols" -lt 40 ]; then
+    cols=80
+  fi
+  printf '%s\n' "$cols"
 }
 
 fetch_horizons_craft() {
@@ -84,8 +159,6 @@ fetch_horizons_craft() {
     return 1
   fi
 
-  # Extract the two ephemeris rows between $$SOE and $$EOE:
-  # CSV columns: date, solar_flag, lunar_flag, delta(AU), deldot(km/s), 1-way_LT(min)
   printf '%s\n' "$resp" | awk -F',' '
     /\$\$SOE/ { in_soe = 1; next }
     /\$\$EOE/ { in_soe = 0 }
@@ -108,17 +181,15 @@ load_ephem_cache() {
   IFS= read -r line < "$EPHEM_CACHE" || return 1
   read -r epoch_0 epoch_1 dist_0_v1 vel_0_v1 dist_1_v1 vel_1_v1 dist_0_v2 vel_0_v2 dist_1_v2 vel_1_v2 fetched_at <<< "$line"
 
-  # Validate required fields are numeric
   for val in "${epoch_0:-}" "${epoch_1:-}" "${dist_0_v1:-}" "${vel_0_v1:-}" "${dist_1_v1:-}" "${vel_1_v1:-}" "${dist_0_v2:-}" "${vel_0_v2:-}" "${dist_1_v2:-}" "${vel_1_v2:-}" "${fetched_at:-}"; do
     [[ "$val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || return 1
   done
 
-  # Ensure current time falls within cached bracket [epoch_0, epoch_1]
-  (( now_epoch >= epoch_0 && now_epoch <= epoch_1 ))
+  (( now_int >= epoch_0 && now_int <= epoch_1 ))
 }
 
 refresh_ephem_cache() {
-  local e0=$(( (now_epoch / 3600) * 3600 ))
+  local e0=$(( (now_int / 3600) * 3600 ))
   local e1=$(( e0 + 3600 ))
   local start_str stop_str
   start_str=$(format_utc_for_horizons "$e0")
@@ -128,7 +199,6 @@ refresh_ephem_cache() {
   tmp_v1=$(mktemp)
   tmp_v2=$(mktemp)
   tmp_cache=$(mktemp "$CACHE_DIR/.voyager_ephem.XXXXXX")
-  trap 'rm -f "${tmp_v1:-}" "${tmp_v2:-}" "${tmp_cache:-}"' EXIT
 
   fetch_horizons_craft "-31" "$start_str" "$stop_str" "$tmp_v1" &
   local pid_v1=$!
@@ -140,8 +210,8 @@ refresh_ephem_cache() {
   wait "$pid_v2" || rc_v2=$?
 
   if [ "$rc_v1" -ne 0 ] || [ "$rc_v2" -ne 0 ]; then
-    echo "Error: failed to fetch live ephemeris data from NASA JPL Horizons API." >&2
-    exit 1
+    rm -f "$tmp_v1" "$tmp_v2" "$tmp_cache"
+    return 1
   fi
 
   {
@@ -156,7 +226,7 @@ refresh_ephem_cache() {
 
   epoch_0="$e0"
   epoch_1="$e1"
-  fetched_at="$now_epoch"
+  fetched_at="$now_int"
 
   printf '%s %s %s %s %s %s %s %s %s %s %s\n' \
     "$epoch_0" "$epoch_1" \
@@ -166,17 +236,8 @@ refresh_ephem_cache() {
   mv -f "$tmp_cache" "$EPHEM_CACHE"
 
   rm -f "$tmp_v1" "$tmp_v2"
-  trap - EXIT
+  return 0
 }
-
-now_epoch=$(date +%s)
-
-if $FORCE_REFRESH || ! load_ephem_cache; then
-  refresh_ephem_cache
-fi
-
-echo "NASA JPL Horizons ephemeris synced: $(format_utc_time "$fetched_at")"
-echo
 
 load_last() {
   LAST_TIME=""
@@ -195,107 +256,625 @@ load_last() {
   fi
 }
 
-save_current() {
-  local tmp_last
-  tmp_last=$(mktemp "$CACHE_DIR/.voyager_last.XXXXXX")
-  printf '%s %s %s\n' "$now_epoch" "$curr_v1" "$curr_v2" > "$tmp_last"
-  mv -f "$tmp_last" "$LAST_RUN_CACHE"
-}
-
-compute_one() {
-  awk -v e0="$epoch_0" -v e1="$epoch_1" -v d0="$1" -v d1="$2" -v now="$now_epoch" '
+compute_current_ints() {
+  awk -v e0="$epoch_0" -v e1="$epoch_1" \
+      -v d0_1="$dist_0_v1" -v d1_1="$dist_1_v1" \
+      -v d0_2="$dist_0_v2" -v d1_2="$dist_1_v2" \
+      -v now="$1" '
     BEGIN {
       frac = (e1 == e0) ? 0 : (now - e0) / (e1 - e0)
-      value = d0 + frac * (d1 - d0)
-      printf "%.0f\n", value
+      printf "%.0f %.0f\n", d0_1 + frac * (d1_1 - d0_1), d0_2 + frac * (d1_2 - d0_2)
     }
   '
 }
 
-compute_and_print() {
-  local label="$1"
-  local d0="$2"
-  local d1="$3"
-  local v0="$4"
-  local v1="$5"
+save_current() {
+  local ts_int="$1"
+  local v1_int="$2"
+  local v2_int="$3"
+  local tmp_last
+  tmp_last=$(mktemp "$CACHE_DIR/.voyager_last.XXXXXX")
+  printf '%s %s %s\n' "$ts_int" "$v1_int" "$v2_int" > "$tmp_last"
+  mv -f "$tmp_last" "$LAST_RUN_CACHE"
+}
 
-  awk -v e0="$epoch_0" -v e1="$epoch_1" -v d0="$d0" -v d1="$d1" -v v0="$v0" -v v1="$v1" -v now="$now_epoch" -v label="$label" '
-  function add_commas(n,    sign, s, len, out, count, i) {
+render_plain() {
+  local now_f="$1"
+  local synced_str="$2"
+  local last_str="$3"
+
+  awk -v e0="$epoch_0" -v e1="$epoch_1" \
+      -v d0_1="$dist_0_v1" -v d1_1="$dist_1_v1" -v v0_1="$vel_0_v1" -v v1_1="$vel_1_v1" \
+      -v d0_2="$dist_0_v2" -v d1_2="$dist_1_v2" -v v0_2="$vel_0_v2" -v v1_2="$vel_1_v2" \
+      -v now="$now_f" -v synced="$synced_str" \
+      -v last_t="$LAST_TIME" -v last_v1="$LAST_V1" -v last_v2="$LAST_V2" -v last_str="$last_str" '
+  function commas(n,    sign, s, len, out, c, i) {
     sign = ""
-    if (n < 0) {
-      sign = "-"
-      n = -n
-    }
+    if (n < 0) { sign = "-"; n = -n }
     s = sprintf("%.0f", n)
-    len = length(s)
-    out = ""
-    count = 0
+    len = length(s); out = ""; c = 0
     for (i = len; i >= 1; i--) {
       out = substr(s, i, 1) out
-      count++
-      if (count % 3 == 0 && i > 1) out = "," out
+      c++
+      if (c % 3 == 0 && i > 1) out = "," out
     }
     return sign out
+  }
+  function fmt_hms(sec,    hh, mm, ss) {
+    if (sec < 0) sec = 0
+    hh = int(sec / 3600)
+    mm = int((sec % 3600) / 60)
+    ss = int(sec % 60)
+    return sprintf("%02d:%02d:%02d", hh, mm, ss)
+  }
+  function print_craft(label, d, v,    au, lsec) {
+    if (d < 0) d = 0
+    au = d / 149597870.7
+    lsec = d / 299792.458
+    printf "%s\n", label
+    printf "  distance   : %s km (%.3e km / %.3f AU)\n", commas(d), d, au
+    printf "  velocity   : %.6f km/s\n", v
+    printf "  light time : %s (hh:mm:ss)\n\n", fmt_hms(lsec)
   }
   BEGIN {
     frac = (e1 == e0) ? 0 : (now - e0) / (e1 - e0)
-    value = d0 + frac * (d1 - d0)
-    vel   = v0 + frac * (v1 - v0)
+    d1 = d0_1 + frac * (d1_1 - d0_1)
+    v1 = v0_1 + frac * (v1_1 - v0_1)
+    d2 = d0_2 + frac * (d1_2 - d0_2)
+    v2 = v0_2 + frac * (v1_2 - v0_2)
 
-    if (value < 0) value = 0
+    printf "NASA JPL Horizons ephemeris synced: %s\n\n", synced
+    print_craft("Voyager 1 distance from Earth", d1, v1)
+    print_craft("Voyager 2 distance from Earth", d2, v2)
 
-    au = value / 149597870.7
-    lsec = value / 299792.458
-    hh = int(lsec / 3600)
-    mm = int((lsec % 3600) / 60)
-    ss = int(lsec % 60)
-
-    printf("%s\n", label)
-    printf("  distance   : %s km (%.3e km / %.3f AU)\n", add_commas(value), value, au)
-    printf("  velocity   : %.6f km/s\n", vel)
-    printf("  light time : %02d:%02d:%02d (hh:mm:ss)\n\n", hh, mm, ss)
+    if (last_t != "" && last_v1 != "" && last_v2 != "") {
+      printf "since last run (%s):\n", last_str
+      printf "  voyager 1 change : %s km\n", commas(d1 - last_v1)
+      printf "  voyager 2 change : %s km\n", commas(d2 - last_v2)
+    } else {
+      printf "no previous run data to compare\n"
+    }
   }'
 }
 
-format_delta() {
-  awk -v cur="$1" -v prev="$2" '
-  function add_commas(n,    sign, s, len, out, count, i) {
+render_tui() {
+  local now_f="$1"
+  local frame="$2"
+  local cols="$3"
+  local synced_str="$4"
+  local utc_now_str="$5"
+  local last_str="$6"
+  local is_live="$7"
+  local is_paused="$8"
+  local status_msg="$9"
+
+  awk \
+    -v e0="$epoch_0" -v e1="$epoch_1" \
+    -v d0_1="$dist_0_v1" -v d1_1="$dist_1_v1" -v v0_1="$vel_0_v1" -v v1_1="$vel_1_v1" \
+    -v d0_2="$dist_0_v2" -v d1_2="$dist_1_v2" -v v0_2="$vel_0_v2" -v v1_2="$vel_1_v2" \
+    -v now="$now_f" -v frame="$frame" -v cols="$cols" \
+    -v scale="$SCALE_MODE" -v color="$USE_COLOR" \
+    -v synced="$synced_str" -v utc_now="$utc_now_str" \
+    -v last_t="$LAST_TIME" -v last_v1="$LAST_V1" -v last_v2="$LAST_V2" -v last_str="$last_str" \
+    -v is_live="$is_live" -v is_paused="$is_paused" -v status_msg="$status_msg" '
+  function rep(ch, n,    s, i) {
+    s = ""
+    for (i = 0; i < n; i++) s = s ch
+    return s
+  }
+  function commas(n,    sign, s, len, out, c, i) {
     sign = ""
-    if (n < 0) {
-      sign = "-"
-      n = -n
-    }
+    if (n < 0) { sign = "-"; n = -n }
     s = sprintf("%.0f", n)
-    len = length(s)
-    out = ""
-    count = 0
+    len = length(s); out = ""; c = 0
     for (i = len; i >= 1; i--) {
       out = substr(s, i, 1) out
-      count++
-      if (count % 3 == 0 && i > 1) out = "," out
+      c++
+      if (c % 3 == 0 && i > 1) out = "," out
     }
     return sign out
   }
+  function fmt_hms(sec,    hh, mm, ss) {
+    if (sec < 0) sec = 0
+    hh = int(sec / 3600)
+    mm = int((sec % 3600) / 60)
+    ss = int(sec % 60)
+    return sprintf("%02d:%02d:%02d", hh, mm, ss)
+  }
+  function fmt_met(now_sec, launch_sec,    dt, yrs, rem, days, hrs) {
+    dt = now_sec - launch_sec
+    if (dt < 0) dt = 0
+    yrs = int(dt / 31557600)
+    rem = dt - yrs * 31557600
+    days = int(rem / 86400)
+    hrs = int((rem % 86400) / 3600)
+    return sprintf("%dy %03dd %02dh", yrs, days, hrs)
+  }
+  function pad_r(s, w,    l) {
+    l = length(s)
+    if (l >= w) return substr(s, 1, w)
+    return s rep(" ", w - l)
+  }
+  function pos_on_track(au, max_au, tw, mode,    ratio, p) {
+    if (au <= 0) return 0
+    if (mode == "log") {
+      ratio = log(au + 1.0) / log(max_au + 1.0)
+    } else {
+      ratio = au / max_au
+    }
+    if (ratio < 0) ratio = 0
+    if (ratio > 1) ratio = 1
+    p = int(ratio * (tw - 1) + 0.5)
+    return p
+  }
+  function build_beam(width, fr, speed, reverse,    i, p1, p2, s, ch, idx) {
+    # Animated radio signal beam across starfield
+    p1 = (fr * speed) % width
+    p2 = (p1 + int(width / 2)) % width
+    s = ""
+    for (i = 0; i < width; i++) {
+      idx = reverse ? (width - 1 - i) : i
+      if (idx == p1 || idx == p2) {
+        s = s C_BCYN ">" C_RST
+      } else if ((p1 >= 1 && idx == p1 - 1) || (p2 >= 1 && idx == p2 - 1)) {
+        s = s C_CYN "=" C_RST
+      } else if ((p1 >= 2 && idx == p1 - 2) || (p2 >= 2 && idx == p2 - 2)) {
+        s = s C_DIM "-" C_RST
+      } else {
+        # subtle twinkling starfield
+        if (((i * 17 + fr) % 29) == 0) {
+          s = s C_WHT "." C_RST
+        } else if (((i * 13 + speed * 7) % 11) == 0) {
+          s = s C_DIM "." C_RST
+        } else {
+          s = s " "
+        }
+      }
+    }
+    return s
+  }
+  function build_star_row(width, fr, seed,    i, s, h) {
+    s = ""
+    for (i = 0; i < width; i++) {
+      h = (i * 31 + seed * 17) % 97
+      if (h == 3 || h == 41) {
+        if (((fr + i) % 12) < 2) s = s C_BWHT "*" C_RST
+        else s = s C_DIM "." C_RST
+      } else if (h == 19 || h == 73) {
+        s = s C_DIM "+" C_RST
+      } else if (h == 57 || h == 89) {
+        s = s C_DIM "." C_RST
+      } else {
+        s = s " "
+      }
+    }
+    return s
+  }
+  function card_line(inner_w, key, val, val_col,    klen, vlen, gap) {
+    klen = length(key)
+    vlen = length(val)
+    gap = inner_w - klen - vlen
+    if (gap < 1) gap = 1
+    return C_BDR "│ " C_RST C_DIM key C_RST rep(" ", gap) val_col val C_RST C_BDR " │" C_RST
+  }
+  function emit(line) {
+    if (is_live == 1) printf "%s\033[K\n", line
+    else printf "%s\n", line
+  }
   BEGIN {
-    diff = cur - prev
-    print add_commas(diff)
+    if (color == "always") {
+      C_RST  = "\033[0m"
+      C_BOLD = "\033[1m"
+      C_DIM  = "\033[2m"
+      C_RED  = "\033[31m"
+      C_GRN  = "\033[32m"
+      C_YEL  = "\033[33m"
+      C_BLU  = "\033[34m"
+      C_MAG  = "\033[35m"
+      C_CYN  = "\033[36m"
+      C_WHT  = "\033[37m"
+      C_BRED = "\033[1;31m"
+      C_BGRN = "\033[1;32m"
+      C_BYEL = "\033[1;33m"
+      C_BCYN = "\033[1;36m"
+      C_BMAG = "\033[1;35m"
+      C_BWHT = "\033[1;37m"
+      C_BDR  = "\033[38;5;240m"
+    } else {
+      C_RST = C_BOLD = C_DIM = C_RED = C_GRN = C_YEL = C_BLU = C_MAG = C_CYN = C_WHT = ""
+      C_BRED = C_BGRN = C_BYEL = C_BCYN = C_BMAG = C_BWHT = C_BDR = ""
+    }
+
+    # Layout width (capped nicely at 84, minimum 58)
+    W = cols
+    if (W > 84) W = 84
+    if (W < 58) W = 58
+    IN = W - 4
+
+    frac = (e1 == e0) ? 0 : (now - e0) / (e1 - e0)
+    d1 = d0_1 + frac * (d1_1 - d0_1)
+    v1 = v0_1 + frac * (v1_1 - v0_1)
+    d2 = d0_2 + frac * (d1_2 - d0_2)
+    v2 = v0_2 + frac * (v1_2 - v0_2)
+    if (d1 < 0) d1 = 0
+    if (d2 < 0) d2 = 0
+
+    AU_KM = 149597870.7
+    C_KMS = 299792.458
+    au1 = d1 / AU_KM; lt1 = d1 / C_KMS; ld1 = lt1 / 86400.0
+    au2 = d2 / AU_KM; lt2 = d2 / C_KMS; ld2 = lt2 / 86400.0
+
+    # Launch epochs (UTC): V1 = 1977-09-05 12:56:00, V2 = 1977-08-20 14:29:00
+    met1 = fmt_met(now, 242312160)
+    met2 = fmt_met(now, 240935340)
+
+    # ── HEADER ──────────────────────────────────────────────────────────────
+    if (is_live == 1) {
+      if (is_paused == 1) {
+        badge_raw = "|| PAUSED"
+        badge_col = C_BYEL "|| PAUSED" C_RST
+      } else if ((frame % 10) < 5) {
+        badge_raw = "● LIVE"
+        badge_col = C_BGRN "● LIVE" C_RST
+      } else {
+        badge_raw = "○ LIVE"
+        badge_col = C_GRN "○ LIVE" C_RST
+      }
+    } else {
+      badge_raw = "● JPL HORIZONS"
+      badge_col = C_BCYN "● JPL HORIZONS" C_RST
+    }
+
+    title_raw = "VOYAGER INTERSTELLAR TELEMETRY"
+    right_raw = badge_raw "  " utc_now
+    hgap = IN - length(title_raw) - length(right_raw)
+    if (hgap < 1) hgap = 1
+
+    emit(C_BDR "╭" rep("─", W - 2) "╮" C_RST)
+    emit(C_BDR "│ " C_RST C_BWHT title_raw C_RST rep(" ", hgap) badge_col "  " C_DIM utc_now C_RST C_BDR " │" C_RST)
+    emit(C_BDR "╰" rep("─", W - 2) "╯" C_RST)
+
+    # ── SECTION 1: COSMIC SCALE MAP ─────────────────────────────────────────
+    max_au = (au1 > 180) ? (int(au1 / 20) + 1) * 20 : 185
+    scale_label = (scale == "log") ? "LOG SCALE" : "LINEAR SCALE (TRUE PROPORTION)"
+    sec1_title = " INTERSTELLAR DISTANCE SCALE  [" scale_label "] "
+    emit(C_BDR "╭─" C_RST C_BCYN sec1_title C_RST C_BDR rep("─", W - 3 - length(sec1_title)) "╮" C_RST)
+
+    # Starry top border inside map
+    emit(C_BDR "│ " C_RST build_star_row(IN, frame, 1) C_BDR " │" C_RST)
+
+    tw = IN - 2
+    p_sun = 0
+    p_ear = pos_on_track(1.0,   max_au, tw, scale)
+    p_jup = pos_on_track(5.2,   max_au, tw, scale)
+    p_nep = pos_on_track(30.1,  max_au, tw, scale)
+    p_hel = pos_on_track(120.0, max_au, tw, scale)
+    p_ld  = pos_on_track(173.14, max_au, tw, scale)
+    p_v2  = pos_on_track(au2,   max_au, tw, scale)
+    p_v1  = pos_on_track(au1,   max_au, tw, scale)
+
+    # Avoid visual collisions on tight tracks
+    if (p_ear <= p_sun) p_ear = p_sun + 1
+    if (p_v1 <= p_v2) p_v1 = p_v2 + 1
+    if (p_v1 >= tw) p_v1 = tw - 1
+
+    # Row 1: Markers above track (prioritize V1 & V2 so they always show)
+    for (i = 0; i < tw; i++) { lbl1[i] = " "; col1[i] = "" }
+    place_tag(lbl1, col1, p_v1, "V1", C_BCYN, tw)
+    place_tag(lbl1, col1, p_v2, "V2", C_BMAG, tw)
+    place_tag(lbl1, col1, p_hel, (scale == "log" ? "Helio" : "Heliopause"), C_YEL, tw)
+    place_tag(lbl1, col1, p_nep, "Nep", C_BLU, tw)
+
+    line_top = " "
+    for (i = 0; i < tw; i++) {
+      if (col1[i] != "") line_top = line_top col1[i] lbl1[i] C_RST
+      else line_top = line_top lbl1[i]
+    }
+    emit(C_BDR "│ " C_RST line_top " " C_BDR " │" C_RST)
+
+    # Row 2: The actual scale bar
+    bar = " "
+    for (i = 0; i < tw; i++) {
+      if (i == p_sun) {
+        bar = bar C_BYEL "O" C_RST
+      } else if (i == p_v1) {
+        bar = bar C_BCYN ">" C_RST
+      } else if (i == p_v2) {
+        bar = bar C_BMAG ">" C_RST
+      } else if (i == p_hel) {
+        bar = bar C_YEL "┆" C_RST
+      } else if (i == p_nep) {
+        bar = bar C_BLU "●" C_RST
+      } else if (scale == "log" && i == p_jup) {
+        bar = bar C_YEL "o" C_RST
+      } else if (i == p_ear) {
+        bar = bar C_BGRN "·" C_RST
+      } else if (i < p_hel) {
+        bar = bar C_DIM "─" C_RST
+      } else if (i < p_v1) {
+        bar = bar C_CYN "━" C_RST
+      } else {
+        bar = bar C_DIM "·" C_RST
+      }
+    }
+    emit(C_BDR "│ " C_RST bar " " C_BDR " │" C_RST)
+
+    # Row 3: AU ticks underneath (prioritize V1 & V2)
+    for (i = 0; i < tw; i++) { lbl2[i] = " "; col2[i] = "" }
+    place_tag(lbl2, col2, p_sun, "Sun", C_BYEL, tw)
+    place_tag(lbl2, col2, p_v1, sprintf("%.0fAU", au1), C_CYN, tw)
+    place_tag(lbl2, col2, p_v2, sprintf("%.0fAU", au2), C_MAG, tw)
+    place_tag(lbl2, col2, p_hel, "120AU", C_YEL, tw)
+    place_tag(lbl2, col2, p_nep, "30AU", C_DIM, tw)
+    if (scale == "log") {
+      place_tag(lbl2, col2, p_ear, "1AU", C_GRN, tw)
+      place_tag(lbl2, col2, p_jup, "5AU", C_DIM, tw)
+    }
+
+    line_bot = " "
+    for (i = 0; i < tw; i++) {
+      if (col2[i] != "") line_bot = line_bot col2[i] lbl2[i] C_RST
+      else line_bot = line_bot lbl2[i]
+    }
+    emit(C_BDR "│ " C_RST line_bot " " C_BDR " │" C_RST)
+
+    # Legend line
+    leg_raw = "O Sun  · Earth (1 AU)  ● Neptune (30 AU)  ┆ Heliopause (~120 AU)  > Voyagers"
+    if (length(leg_raw) > IN) leg_raw = substr(leg_raw, 1, IN)
+    emit(C_BDR "│ " C_RST C_DIM pad_r(leg_raw, IN) C_RST C_BDR " │" C_RST)
+    emit(C_BDR "╰" rep("─", W - 2) "╯" C_RST)
+
+    # ── SECTION 2: LIVE DEEP SPACE RADIO LINK ───────────────────────────────
+    sec2_title = " DEEP SPACE NETWORK SIGNAL LINK (LIGHT SPEED: 299,792 km/s) "
+    if (length(sec2_title) > W - 6) sec2_title = " DEEP SPACE RADIO LINK "
+    emit(C_BDR "╭─" C_RST C_BMAG sec2_title C_RST C_BDR rep("─", W - 3 - length(sec2_title)) "╮" C_RST)
+
+    # Beam layout: "  ((O)) " (8) + beam + " <==O V1 [24:00:55]" (19) => overhead 27
+    beam_w = IN - 27
+    if (beam_w < 10) beam_w = 10
+    v1_tag = sprintf(" <==O V1 [%s]", fmt_hms(lt1))
+    v2_tag = sprintf(" <==O V2 [%s]", fmt_hms(lt2))
+
+    # V2 is closer so its beam is proportionally shorter!
+    v2_beam_w = int(beam_w * (au2 / au1) + 0.5)
+    if (v2_beam_w < 6) v2_beam_w = 6
+    v2_pad = beam_w - v2_beam_w
+
+    emit(C_BDR "│ " C_RST C_BGRN " ((O)) " C_RST build_beam(beam_w, frame, 1, 0) C_BCYN v1_tag C_RST rep(" ", IN - 7 - beam_w - length(v1_tag)) C_BDR " │" C_RST)
+    emit(C_BDR "│ " C_RST C_DIM  " Earth " C_RST build_star_row(beam_w, frame, 2) rep(" ", IN - 7 - beam_w) C_BDR " │" C_RST)
+    emit(C_BDR "│ " C_RST C_BGRN " ((O)) " C_RST build_beam(v2_beam_w, frame + 4, 1, 0) C_BMAG v2_tag C_RST build_star_row(v2_pad, frame, 3) rep(" ", IN - 7 - v2_beam_w - length(v2_tag) - v2_pad) C_BDR " │" C_RST)
+    emit(C_BDR "╰" rep("─", W - 2) "╯" C_RST)
+
+    # ── SECTION 3: TELEMETRY CARDS ──────────────────────────────────────────
+    v1_dir = (v1 >= 0) ? sprintf("▲ +%.3f km/s", v1) : sprintf("▼ %.3f km/s", v1)
+    v2_dir = (v2 >= 0) ? sprintf("▲ +%.3f km/s", v2) : sprintf("▼ %.3f km/s", v2)
+    v1_vcol = (v1 >= 0) ? C_BGRN : C_BYEL
+    v2_vcol = (v2 >= 0) ? C_BGRN : C_BYEL
+
+    v1_dist_s = commas(d1) " km"
+    v2_dist_s = commas(d2) " km"
+    v1_au_s   = sprintf("%.3f AU (%.3f ld)", au1, ld1)
+    v2_au_s   = sprintf("%.3f AU (%.3f ld)", au2, ld2)
+    v1_lt_s   = fmt_hms(lt1) " (1-way)"
+    v2_lt_s   = fmt_hms(lt2) " (1-way)"
+    v1_rt_s   = fmt_hms(lt1 * 2) " (ping)"
+    v2_rt_s   = fmt_hms(lt2 * 2) " (ping)"
+
+    if (W >= 76) {
+      # Side-by-side cards
+      cw = int((W - 2) / 2)
+      cin = cw - 4
+      gap_c = W - 2 * cw
+
+      t1 = " VOYAGER 1 "
+      t2 = " VOYAGER 2 "
+      emit(C_BDR "╭─" C_RST C_BCYN t1 C_RST C_BDR rep("─", cw - 3 - length(t1)) "╮" C_RST rep(" ", gap_c) \
+           C_BDR "╭─" C_RST C_BMAG t2 C_RST C_BDR rep("─", cw - 3 - length(t2)) "╮" C_RST)
+
+      emit(card_line(cin, "Distance", v1_dist_s, C_BWHT) rep(" ", gap_c) card_line(cin, "Distance", v2_dist_s, C_BWHT))
+      emit(card_line(cin, "Scale",    v1_au_s,   C_CYN)  rep(" ", gap_c) card_line(cin, "Scale",    v2_au_s,   C_MAG))
+      emit(card_line(cin, "Velocity", v1_dir,    v1_vcol) rep(" ", gap_c) card_line(cin, "Velocity", v2_dir,   v2_vcol))
+      emit(card_line(cin, "Light",    v1_lt_s,   C_YEL)  rep(" ", gap_c) card_line(cin, "Light",    v2_lt_s,   C_YEL))
+      emit(card_line(cin, "Roundtrip", v1_rt_s,  C_DIM)  rep(" ", gap_c) card_line(cin, "Roundtrip", v2_rt_s,  C_DIM))
+      emit(card_line(cin, "Mission",  met1,      C_WHT)  rep(" ", gap_c) card_line(cin, "Mission",  met2,      C_WHT))
+
+      emit(C_BDR "╰" rep("─", cw - 2) "╯" C_RST rep(" ", gap_c) C_BDR "╰" rep("─", cw - 2) "╯" C_RST)
+    } else {
+      # Stacked cards for narrow terminals
+      cw = W
+      cin = cw - 4
+      t1 = " VOYAGER 1 (INTERSTELLAR) "
+      t2 = " VOYAGER 2 (INTERSTELLAR) "
+      emit(C_BDR "╭─" C_RST C_BCYN t1 C_RST C_BDR rep("─", cw - 3 - length(t1)) "╮" C_RST)
+      emit(card_line(cin, "Distance",  v1_dist_s, C_BWHT))
+      emit(card_line(cin, "Scale",     v1_au_s,   C_CYN))
+      emit(card_line(cin, "Velocity",  v1_dir,    v1_vcol))
+      emit(card_line(cin, "Light",     v1_lt_s,   C_YEL))
+      emit(card_line(cin, "Roundtrip", v1_rt_s,   C_DIM))
+      emit(card_line(cin, "Mission",   met1,      C_WHT))
+      emit(C_BDR "╰" rep("─", cw - 2) "╯" C_RST)
+
+      emit(C_BDR "╭─" C_RST C_BMAG t2 C_RST C_BDR rep("─", cw - 3 - length(t2)) "╮" C_RST)
+      emit(card_line(cin, "Distance",  v2_dist_s, C_BWHT))
+      emit(card_line(cin, "Scale",     v2_au_s,   C_MAG))
+      emit(card_line(cin, "Velocity",  v2_dir,    v2_vcol))
+      emit(card_line(cin, "Light",     v2_lt_s,   C_YEL))
+      emit(card_line(cin, "Roundtrip", v2_rt_s,   C_DIM))
+      emit(card_line(cin, "Mission",   met2,      C_WHT))
+      emit(C_BDR "╰" rep("─", cw - 2) "╯" C_RST)
+    }
+
+    # ── FOOTER ──────────────────────────────────────────────────────────────
+    if (last_t != "" && last_v1 != "" && last_v2 != "") {
+      dv1 = d1 - last_v1
+      dv2 = d2 - last_v2
+      s1 = (dv1 >= 0 ? "+" : "") commas(dv1) " km"
+      s2 = (dv2 >= 0 ? "+" : "") commas(dv2) " km"
+      emit(C_DIM "  Since " last_str "  │  V1: " C_RST C_CYN s1 C_RST C_DIM "   V2: " C_RST C_MAG s2 C_RST)
+    } else {
+      emit(C_DIM "  Ephemeris synced: " synced "  │  First run recorded" C_RST)
+    }
+
+    if (is_live == 1) {
+      if (status_msg != "") {
+        emit(C_BYEL "  " status_msg C_RST)
+      } else {
+        emit(C_DIM "  [q] quit   [s] toggle linear/log   [r] refresh   [p] pause" C_RST)
+      }
+    } else {
+      emit(C_DIM "  Tip: run '\''voyager --live'\'' for animated TUI   |   '\''voyager --scale log'\'' for log map" C_RST)
+    }
+  }
+  function place_tag(arr, carr, center, txt, col, maxw,    len, start, i) {
+    len = length(txt)
+    start = center - int(len / 2)
+    if (start < 0) start = 0
+    if (start + len > maxw) start = maxw - len
+    if (start < 0) return
+    # Only place if target cells are empty (prevents overlapping labels)
+    for (i = 0; i < len; i++) {
+      if (arr[start + i] != " ") return
+    }
+    for (i = 0; i < len; i++) {
+      arr[start + i] = substr(txt, i + 1, 1)
+      carr[start + i] = col
+    }
   }'
 }
 
-load_last
+# ── INITIAL SYNC ────────────────────────────────────────────────────────────
+now_f=$(get_now_float)
+now_int=${now_f%%.*}
 
-curr_v1=$(compute_one "$dist_0_v1" "$dist_1_v1")
-curr_v2=$(compute_one "$dist_0_v2" "$dist_1_v2")
-
-compute_and_print "Voyager 1 distance from Earth" "$dist_0_v1" "$dist_1_v1" "$vel_0_v1" "$vel_1_v1"
-compute_and_print "Voyager 2 distance from Earth" "$dist_0_v2" "$dist_1_v2" "$vel_0_v2" "$vel_1_v2"
-
-if [ -n "$LAST_TIME" ] && [ -n "$LAST_V1" ] && [ -n "$LAST_V2" ]; then
-  echo "since last run ($(format_local_time "$LAST_TIME")):"
-  echo "  voyager 1 change : $(format_delta "$curr_v1" "$LAST_V1") km"
-  echo "  voyager 2 change : $(format_delta "$curr_v2" "$LAST_V2") km"
-else
-  echo "no previous run data to compare"
+if $FORCE_REFRESH || ! load_ephem_cache; then
+  if ! refresh_ephem_cache; then
+    echo "Error: failed to fetch live ephemeris data from NASA JPL Horizons API." >&2
+    exit 1
+  fi
 fi
 
-save_current
+load_last
+synced_str=$(format_utc_time "$fetched_at")
+last_str=""
+if [ -n "$LAST_TIME" ]; then
+  last_str=$(format_local_time "$LAST_TIME")
+fi
+
+# ── SNAPSHOT MODE ───────────────────────────────────────────────────────────
+if ! $LIVE_MODE; then
+  if $PLAIN_MODE; then
+    render_plain "$now_f" "$synced_str" "$last_str"
+  else
+    cols=$(get_term_cols)
+    utc_now_str=$(format_utc_time "$now_int")
+    render_tui "$now_f" 6 "$cols" "$synced_str" "$utc_now_str" "$last_str" 0 0 ""
+  fi
+
+  read -r curr_v1 curr_v2 < <(compute_current_ints "$now_f")
+  save_current "$now_int" "$curr_v1" "$curr_v2"
+  exit 0
+fi
+
+# ── LIVE INTERACTIVE TUI MODE ───────────────────────────────────────────────
+if [ ! -t 1 ]; then
+  echo "Error: --live requires an interactive terminal." >&2
+  exit 1
+fi
+
+TUI_ACTIVE=false
+cleanup_tui() {
+  if $TUI_ACTIVE; then
+    printf '\033[?25h\033[?1049l'
+    TUI_ACTIVE=false
+  fi
+  local end_f end_int ev1 ev2
+  end_f=$(get_now_float)
+  end_int=${end_f%%.*}
+  read -r ev1 ev2 < <(compute_current_ints "$end_f")
+  save_current "$end_int" "$ev1" "$ev2"
+}
+trap cleanup_tui EXIT
+trap 'exit 0' INT TERM
+
+# Enter alternate screen & hide cursor
+printf '\033[?1049h\033[?25l\033[2J\033[H'
+TUI_ACTIVE=true
+
+frame=0
+paused=0
+status_msg=""
+status_ttl=0
+frozen_now_f="$now_f"
+frozen_utc_str=$(format_utc_time "$now_int")
+
+while true; do
+  if [ "$paused" -eq 0 ]; then
+    now_f=$(get_now_float)
+    now_int=${now_f%%.*}
+    utc_now_str=$(format_utc_time "$now_int")
+    frozen_now_f="$now_f"
+    frozen_utc_str="$utc_now_str"
+    frame=$((frame + 1))
+
+    # Automatically refresh ephemeris when crossing the hour boundary
+    if (( now_int > epoch_1 )); then
+      if refresh_ephem_cache; then
+        synced_str=$(format_utc_time "$fetched_at")
+        status_msg="Auto-synced hourly ephemeris from JPL Horizons"
+        status_ttl=25
+      fi
+    fi
+  fi
+
+  if [ "$status_ttl" -gt 0 ]; then
+    status_ttl=$((status_ttl - 1))
+    if [ "$status_ttl" -eq 0 ]; then
+      status_msg=""
+    fi
+  fi
+
+  cols=$(get_term_cols)
+  frame_buf=$(render_tui "$frozen_now_f" "$frame" "$cols" "$synced_str" "$frozen_utc_str" "$last_str" 1 "$paused" "$status_msg")
+  printf '\033[H%s\n\033[J' "$frame_buf"
+
+  # Non-blocking key read (~10 FPS)
+  key=""
+  if IFS= read -rsn1 -t 0.1 key; then
+    case "$key" in
+      q|Q|$'\x1b')
+        break
+        ;;
+      s|S)
+        if [ "$SCALE_MODE" = "linear" ]; then
+          SCALE_MODE="log"
+          status_msg="Switched to LOG distance scale"
+        else
+          SCALE_MODE="linear"
+          status_msg="Switched to LINEAR distance scale (true proportion)"
+        fi
+        status_ttl=20
+        ;;
+      p|P|' ')
+        if [ "$paused" -eq 0 ]; then
+          paused=1
+        else
+          paused=0
+        fi
+        ;;
+      r|R)
+        status_msg="Refreshing ephemeris from NASA JPL Horizons..."
+        frame_buf=$(render_tui "$frozen_now_f" "$frame" "$cols" "$synced_str" "$frozen_utc_str" "$last_str" 1 "$paused" "$status_msg")
+        printf '\033[H%s\n\033[J' "$frame_buf"
+        now_f=$(get_now_float)
+        now_int=${now_f%%.*}
+        if refresh_ephem_cache; then
+          synced_str=$(format_utc_time "$fetched_at")
+          status_msg="Refreshed ephemeris from JPL Horizons"
+        else
+          status_msg="Refresh failed (keeping cached ephemeris)"
+        fi
+        status_ttl=25
+        ;;
+    esac
+  fi
+done
