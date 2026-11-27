@@ -1,134 +1,301 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-URL='https://science.nasa.gov/specials/apps/voyager-vital-signs/assets/javascripts/distance_data.js'
-TMP="$(mktemp)"
-trap 'rm -f "$TMP"' EXIT
+HORIZONS_API='https://ssd.jpl.nasa.gov/api/horizons.api'
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+EPHEM_CACHE="$CACHE_DIR/voyager_ephem_cache"
+LAST_RUN_CACHE="$CACHE_DIR/voyager_last_run"
 
-curl -s "$URL" > "$TMP" || { echo "failed to fetch $URL" >&2; exit 1; }
+FORCE_REFRESH=false
 
-LAST_MODIFIED=$(curl -sI "$URL" | grep -i "Last-Modified" | cut -d':' -f2- | xargs)
+usage() {
+  cat <<'EOF'
+Usage: voyager [OPTIONS]
 
-if [ -n "$LAST_MODIFIED" ]; then
-  echo "NASA distance_data.js last updated: $LAST_MODIFIED"
-else
-  echo "NASA distance_data.js last update time not available"
-fi
-echo
+Display live Earth distance, velocity, and one-way light time for
+NASA's Voyager 1 and Voyager 2 spacecraft using the JPL Horizons API.
 
-get() {
-  local name="$1"
-  grep -Eo "let ${name} *= *-?[0-9]+(\.[0-9]+)?;" "$TMP" | head -n1 \
-    | sed -E "s/let ${name} *= *(-?[0-9]+(\.[0-9]+)?);/\\1/"
+Options:
+  -r, --refresh   Force refresh of cached ephemeris data from JPL Horizons
+  -h, --help      Show this help message and exit
+EOF
 }
 
-epoch_0=$(get epoch_0)
-epoch_1=$(get epoch_1)
+for arg in "$@"; do
+  case "$arg" in
+    -r|--refresh)
+      FORCE_REFRESH=true
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
 
-dist_0_v1=$(get dist_0_v1)
-dist_1_v1=$(get dist_1_v1)
-dist_0_v2=$(get dist_0_v2)
-dist_1_v2=$(get dist_1_v2)
+for cmd in curl awk date; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Error: required command '$cmd' not found." >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$CACHE_DIR"
+
+format_utc_for_horizons() {
+  local ts="$1"
+  date -u -d "@$ts" "+%Y-%m-%d %H:%M" 2>/dev/null || date -u -r "$ts" "+%Y-%m-%d %H:%M"
+}
+
+format_local_time() {
+  local ts="$1"
+  date -d "@$ts" 2>/dev/null || date -r "$ts"
+}
+
+format_utc_time() {
+  local ts="$1"
+  date -u -d "@$ts" "+%Y-%m-%d %H:%M:%S UTC" 2>/dev/null || date -u -r "$ts" "+%Y-%m-%d %H:%M:%S UTC"
+}
+
+fetch_horizons_craft() {
+  local target_id="$1"
+  local start_str="$2"
+  local stop_str="$3"
+  local out_file="$4"
+
+  local resp
+  if ! resp=$(curl -fsSG --max-time 15 "$HORIZONS_API" \
+      --data-urlencode "format=text" \
+      --data-urlencode "COMMAND='$target_id'" \
+      --data-urlencode "OBJ_DATA='NO'" \
+      --data-urlencode "MAKE_EPHEM='YES'" \
+      --data-urlencode "EPHEM_TYPE='OBSERVER'" \
+      --data-urlencode "CENTER='500@399'" \
+      --data-urlencode "START_TIME='$start_str'" \
+      --data-urlencode "STOP_TIME='$stop_str'" \
+      --data-urlencode "STEP_SIZE='1h'" \
+      --data-urlencode "QUANTITIES='20,21'" \
+      --data-urlencode "CSV_FORMAT='YES'"); then
+    return 1
+  fi
+
+  # Extract the two ephemeris rows between $$SOE and $$EOE:
+  # CSV columns: date, solar_flag, lunar_flag, delta(AU), deldot(km/s), 1-way_LT(min)
+  printf '%s\n' "$resp" | awk -F',' '
+    /\$\$SOE/ { in_soe = 1; next }
+    /\$\$EOE/ { in_soe = 0 }
+    in_soe && NF >= 5 {
+      au = $4; gsub(/^[ \t]+|[ \t\r]+$/, "", au)
+      vel = $5; gsub(/^[ \t]+|[ \t\r]+$/, "", vel)
+      if (au ~ /^-?[0-9]+(\.[0-9]+)?$/ && vel ~ /^-?[0-9]+(\.[0-9]+)?$/) {
+        printf "%.15f %.10f\n", au * 149597870.7, vel
+      }
+    }
+  ' > "$out_file"
+
+  [ "$(wc -l < "$out_file")" -ge 2 ]
+}
+
+load_ephem_cache() {
+  [ -f "$EPHEM_CACHE" ] || return 1
+
+  local line
+  IFS= read -r line < "$EPHEM_CACHE" || return 1
+  read -r epoch_0 epoch_1 dist_0_v1 vel_0_v1 dist_1_v1 vel_1_v1 dist_0_v2 vel_0_v2 dist_1_v2 vel_1_v2 fetched_at <<< "$line"
+
+  # Validate required fields are numeric
+  for val in "${epoch_0:-}" "${epoch_1:-}" "${dist_0_v1:-}" "${vel_0_v1:-}" "${dist_1_v1:-}" "${vel_1_v1:-}" "${dist_0_v2:-}" "${vel_0_v2:-}" "${dist_1_v2:-}" "${vel_1_v2:-}" "${fetched_at:-}"; do
+    [[ "$val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || return 1
+  done
+
+  # Ensure current time falls within cached bracket [epoch_0, epoch_1]
+  (( now_epoch >= epoch_0 && now_epoch <= epoch_1 ))
+}
+
+refresh_ephem_cache() {
+  local e0=$(( (now_epoch / 3600) * 3600 ))
+  local e1=$(( e0 + 3600 ))
+  local start_str stop_str
+  start_str=$(format_utc_for_horizons "$e0")
+  stop_str=$(format_utc_for_horizons "$e1")
+
+  local tmp_v1 tmp_v2 tmp_cache
+  tmp_v1=$(mktemp)
+  tmp_v2=$(mktemp)
+  tmp_cache=$(mktemp "$CACHE_DIR/.voyager_ephem.XXXXXX")
+  trap 'rm -f "${tmp_v1:-}" "${tmp_v2:-}" "${tmp_cache:-}"' EXIT
+
+  fetch_horizons_craft "-31" "$start_str" "$stop_str" "$tmp_v1" &
+  local pid_v1=$!
+  fetch_horizons_craft "-32" "$start_str" "$stop_str" "$tmp_v2" &
+  local pid_v2=$!
+
+  local rc_v1=0 rc_v2=0
+  wait "$pid_v1" || rc_v1=$?
+  wait "$pid_v2" || rc_v2=$?
+
+  if [ "$rc_v1" -ne 0 ] || [ "$rc_v2" -ne 0 ]; then
+    echo "Error: failed to fetch live ephemeris data from NASA JPL Horizons API." >&2
+    exit 1
+  fi
+
+  {
+    read -r dist_0_v1 vel_0_v1
+    read -r dist_1_v1 vel_1_v1
+  } < "$tmp_v1"
+
+  {
+    read -r dist_0_v2 vel_0_v2
+    read -r dist_1_v2 vel_1_v2
+  } < "$tmp_v2"
+
+  epoch_0="$e0"
+  epoch_1="$e1"
+  fetched_at="$now_epoch"
+
+  printf '%s %s %s %s %s %s %s %s %s %s %s\n' \
+    "$epoch_0" "$epoch_1" \
+    "$dist_0_v1" "$vel_0_v1" "$dist_1_v1" "$vel_1_v1" \
+    "$dist_0_v2" "$vel_0_v2" "$dist_1_v2" "$vel_1_v2" \
+    "$fetched_at" > "$tmp_cache"
+  mv -f "$tmp_cache" "$EPHEM_CACHE"
+
+  rm -f "$tmp_v1" "$tmp_v2"
+  trap - EXIT
+}
 
 now_epoch=$(date +%s)
 
-CACHEFILE="$HOME/.cache/voyager_last_run"
-mkdir -p "$HOME/.cache"
+if $FORCE_REFRESH || ! load_ephem_cache; then
+  refresh_ephem_cache
+fi
+
+echo "NASA JPL Horizons ephemeris synced: $(format_utc_time "$fetched_at")"
+echo
 
 load_last() {
-  if [ -f "$CACHEFILE" ]; then
-    read LAST_TIME LAST_V1 LAST_V2 < "$CACHEFILE"
-  else
-    LAST_TIME=""
-    LAST_V1=""
-    LAST_V2=""
+  LAST_TIME=""
+  LAST_V1=""
+  LAST_V2=""
+  if [ -f "$LAST_RUN_CACHE" ]; then
+    local line t v1 v2
+    if IFS= read -r line < "$LAST_RUN_CACHE"; then
+      read -r t v1 v2 <<< "$line"
+      if [[ "${t:-}" =~ ^[0-9]+$ ]] && [[ "${v1:-}" =~ ^-?[0-9]+$ ]] && [[ "${v2:-}" =~ ^-?[0-9]+$ ]]; then
+        LAST_TIME="$t"
+        LAST_V1="$v1"
+        LAST_V2="$v2"
+      fi
+    fi
   fi
 }
 
 save_current() {
-  v1_full=$(printf "%.0f" "$curr_v1")
-  v2_full=$(printf "%.0f" "$curr_v2")
-  echo "$now_epoch $v1_full $v2_full" > "$CACHEFILE"
+  local tmp_last
+  tmp_last=$(mktemp "$CACHE_DIR/.voyager_last.XXXXXX")
+  printf '%s %s %s\n' "$now_epoch" "$curr_v1" "$curr_v2" > "$tmp_last"
+  mv -f "$tmp_last" "$LAST_RUN_CACHE"
 }
-
-format_commas() {
-  echo "$1" | sed ':a;s/\B[0-9]\{3\}\>/,&/;ta'
-}
-
-load_last
 
 compute_one() {
   awk -v e0="$epoch_0" -v e1="$epoch_1" -v d0="$1" -v d1="$2" -v now="$now_epoch" '
     BEGIN {
-      if (e1 == e0) rate = 0
-      else rate = (d1 - d0) / (e1 - e0)
-
-      value = d1 + (now - e1) * rate
-
-      # force full integer no scientific notation
+      frac = (e1 == e0) ? 0 : (now - e0) / (e1 - e0)
+      value = d0 + frac * (d1 - d0)
       printf "%.0f\n", value
     }
   '
 }
 
-
-curr_v1=$(compute_one "$dist_0_v1" "$dist_1_v1")
-curr_v2=$(compute_one "$dist_0_v2" "$dist_1_v2")
-
 compute_and_print() {
   local label="$1"
   local d0="$2"
   local d1="$3"
+  local v0="$4"
+  local v1="$5"
 
-  awk -v e0="$epoch_0" -v e1="$epoch_1" -v d0="$d0" -v d1="$d1" -v now="$now_epoch" -v label="$label" '
-  BEGIN{
-    if(e1==e0) rate=0
-    else rate=(d1-d0)/(e1-e0)
+  awk -v e0="$epoch_0" -v e1="$epoch_1" -v d0="$d0" -v d1="$d1" -v v0="$v0" -v v1="$v1" -v now="$now_epoch" -v label="$label" '
+  function add_commas(n,    sign, s, len, out, count, i) {
+    sign = ""
+    if (n < 0) {
+      sign = "-"
+      n = -n
+    }
+    s = sprintf("%.0f", n)
+    len = length(s)
+    out = ""
+    count = 0
+    for (i = len; i >= 1; i--) {
+      out = substr(s, i, 1) out
+      count++
+      if (count % 3 == 0 && i > 1) out = "," out
+    }
+    return sign out
+  }
+  BEGIN {
+    frac = (e1 == e0) ? 0 : (now - e0) / (e1 - e0)
+    value = d0 + frac * (d1 - d0)
+    vel   = v0 + frac * (v1 - v0)
 
-    value = d1 + (now - e1) * rate
-    vel = rate
+    if (value < 0) value = 0
 
-    if(value < 0) value = 0
-
+    au = value / 149597870.7
     lsec = value / 299792.458
     hh = int(lsec / 3600)
     mm = int((lsec % 3600) / 60)
     ss = int(lsec % 60)
 
-    s = sprintf("%.0f", value)
-    len = length(s)
-    out = ""
-    count = 0
-    for(i=len;i>=1;i--){
-      out = substr(s,i,1) out
-      count++
-      if(count % 3 == 0 && i > 1) out = "," out
-    }
-
     printf("%s\n", label)
-    printf("  distance   : %s km (%.3fe+00 km)\n", out, value)
+    printf("  distance   : %s km (%.3e km / %.3f AU)\n", add_commas(value), value, au)
     printf("  velocity   : %.6f km/s\n", vel)
     printf("  light time : %02d:%02d:%02d (hh:mm:ss)\n\n", hh, mm, ss)
   }'
 }
 
-compute_and_print "Voyager 1 distance from Earth" "$dist_0_v1" "$dist_1_v1"
-compute_and_print "Voyager 2 distance from Earth" "$dist_0_v2" "$dist_1_v2"
+format_delta() {
+  awk -v cur="$1" -v prev="$2" '
+  function add_commas(n,    sign, s, len, out, count, i) {
+    sign = ""
+    if (n < 0) {
+      sign = "-"
+      n = -n
+    }
+    s = sprintf("%.0f", n)
+    len = length(s)
+    out = ""
+    count = 0
+    for (i = len; i >= 1; i--) {
+      out = substr(s, i, 1) out
+      count++
+      if (count % 3 == 0 && i > 1) out = "," out
+    }
+    return sign out
+  }
+  BEGIN {
+    diff = cur - prev
+    print add_commas(diff)
+  }'
+}
 
-if [ -n "$LAST_TIME" ] && [ -n "${LAST_V1:-}" ] && [ -n "${LAST_V2:-}" ]; then
-  echo "since last run ($(date -d @$LAST_TIME)):"
+load_last
 
-  d1=$(echo "$curr_v1 - $LAST_V1" | bc -l)
-  d2=$(echo "$curr_v2 - $LAST_V2" | bc -l)
+curr_v1=$(compute_one "$dist_0_v1" "$dist_1_v1")
+curr_v2=$(compute_one "$dist_0_v2" "$dist_1_v2")
 
-  d1_full=$(printf "%.0f" "$d1")
-  d2_full=$(printf "%.0f" "$d2")
+compute_and_print "Voyager 1 distance from Earth" "$dist_0_v1" "$dist_1_v1" "$vel_0_v1" "$vel_1_v1"
+compute_and_print "Voyager 2 distance from Earth" "$dist_0_v2" "$dist_1_v2" "$vel_0_v2" "$vel_1_v2"
 
-  echo "  voyager 1 covered: $(format_commas "$d1_full") km"
-  echo "  voyager 2 covered: $(format_commas "$d2_full") km"
+if [ -n "$LAST_TIME" ] && [ -n "$LAST_V1" ] && [ -n "$LAST_V2" ]; then
+  echo "since last run ($(format_local_time "$LAST_TIME")):"
+  echo "  voyager 1 change : $(format_delta "$curr_v1" "$LAST_V1") km"
+  echo "  voyager 2 change : $(format_delta "$curr_v2" "$LAST_V2") km"
 else
   echo "no previous run data to compare"
 fi
 
 save_current
-
